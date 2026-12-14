@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html>
+
+  <head>
+  <meta http-equiv="X-UA-Compatible" content="IE=edge">
+  <meta http-equiv="content-type" content="text/html; charset=utf-8">
+
+  <meta name="description" content="Takao Shibamoto is a software engineer working on large-scale distributed systems, big data, and AI infrastructure.">
+
+  <!-- Open Graph / Twitter Card metadata.
+       Controls the link preview when the URL is shared on LinkedIn, X,
+       Slack, etc. Page-aware: blog posts advertise their own title +
+       excerpt (+ image if the post defines one); the homepage and all
+       other pages advertise the site title + site.description so pasting
+       takasoft.io shows the site overview, not the first post. -->
+  
+
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="TakaSoft">
+  <meta property="og:title" content="RAG in production is mostly retrieval, not generation">
+  <meta property="og:description" content="RAG stands for retrieval-augmented generation. The idea is simple. Before an AI model answers a question, you search your own documents, pick the most relevant pieces, and hand them to the model al...">
+  <meta property="og:url" content="https://takasoft.io/blog/rag-in-production-is-mostly-retrieval">
+  <meta property="og:image" content="https://takasoft.io/public/assets/og-default.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="RAG in production is mostly retrieval, not generation">
+  <meta name="twitter:description" content="RAG stands for retrieval-augmented generation. The idea is simple. Before an AI model answers a question, you search your own documents, pick the most relevant pieces, and hand them to the model al...">
+  <meta name="twitter:image" content="https://takasoft.io/public/assets/og-default.png">
+
+
+  <!-- Enable responsiveness on mobile devices-->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1">
+
+  <title>
+    
+      RAG in production is mostly retrieval, not generation - TakaSoft
+    
+  </title>
+
+  <!-- CSS -->
+  <link rel="stylesheet" href="/public/css/toc.css">
+  <link rel="stylesheet" href="/public/css/main.css">
+  <link rel="stylesheet" href="/public/css/syntax.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css" integrity="sha384-sRIl4kxILFvY47J16cr9ZwB07vP4J8+LH7qKQnuqkuIAvNWLzeN8tE5YBujZqJLB" crossorigin="anonymous">
+  <link rel="stylesheet" href="https://stackpath.bootstrapcdn.com/font-awesome/4.7.0/css/font-awesome.min.css" crossorigin="anonymous">
+
+  <!-- Icons -->
+  <link rel="apple-touch-icon" href="/public/apple-touch-icon.png">
+  <link rel="shortcut icon" href="/public/favicon.ico">
+
+  <!-- RSS -->
+  <link rel="alternate" type="application/rss+xml" title="RSS" href="/atom.xml">
+
+  
+</head>
+
+
+  <body>
+
+  <nav class="navbar navbar-expand-lg navbar-light bg-faded">
+  <div class="container">
+    <a class="navbar-brand" href="/">TakaSoft</a>
+    
+    <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNavDropdown" aria-controls="navbarNavDropdown" aria-expanded="false" aria-label="Toggle navigation">
+      <span class="navbar-toggler-icon"></span>
+    </button>
+
+    <div class="collapse navbar-collapse" id="navbarNavDropdown">
+      <ul class="navbar-nav ms-auto">
+        <li class="nav-item">
+          <a class="nav-link" href="/">
+            Home <span class="visually-hidden">(current)</span>
+          </a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link" href="/about/">
+            About
+          </a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link" href="https://takasoft.io/astronomy/">
+            Astronomy
+          </a>
+        </li>
+        
+        
+          
+            
+          
+        
+          
+        
+          
+            
+          
+        
+          
+            
+          
+        
+          
+        
+          
+        
+          
+        
+          
+            
+          
+        
+          
+            
+          
+        
+      </ul>
+    </div>
+  </div>
+</nav>
+
+
+  <div>
+    <div class="container">
+  <div class="post">
+    <h1 class="post-title">RAG in production is mostly retrieval, not generation</h1>
+    
+    <span class="post-info">
+      <span class="post-date">
+        <i class="fa fa-calendar"></i>
+        <time class="entry-date published" datetime="2026-05-25T00:00:00+00:00">
+          2026-05-25
+        </time>
+      </span>
+    </span>
+    <p>RAG stands for retrieval-augmented generation. The idea is simple. Before an AI model answers a question, you search your own documents, pick the most relevant pieces, and hand them to the model along with the question. The model then answers using those pieces instead of relying only on what it learned during training.</p>
+
+<p>A good way to picture it is an open-book exam. The model is the student. Retrieval is the step where someone picks which pages of the book the student gets to look at. If you hand over the wrong pages, even a brilliant student gives a bad answer.</p>
+
+<p>That is the main point of this post. Most of the effort in a real RAG product goes into picking the right pages, not into the AI model. And picking the right pages is mostly a search and data problem, the kind backend and data engineers already work on.</p>
+
+<pre><code class="language-mermaid">flowchart LR
+    Q[Question] --&gt; S[Search your documents]
+    S --&gt; P[Best few passages]
+    P --&gt; M[AI model]
+    Q --&gt; M
+    M --&gt; A[Answer]
+
+    style S stroke:#c62828,stroke-width:3px
+</code></pre>
+
+<p>The red box is where most of the quality comes from.</p>
+
+<h3 id="how-the-basic-version-works">How the basic version works</h3>
+
+<p>The tutorial version of RAG has three steps.</p>
+
+<ol>
+  <li><strong>Split your documents into small pieces</strong>, often called chunks. A chunk might be a few paragraphs.</li>
+  <li><strong>Turn each chunk into a list of numbers</strong>, called an embedding. An embedding model does this. Texts with similar meanings get similar numbers, so “annual fees” and “yearly charges” end up close together even though they share no words.</li>
+  <li><strong>At question time, turn the question into numbers too.</strong> Find the chunks whose numbers are closest, and send those chunks to the model.</li>
+</ol>
+
+<p>The system that stores the embeddings and finds the closest ones is called a vector database. You can think of it as a database index built for one kind of query: “find the stored items most similar to this one.”</p>
+
+<p>This works well in a demo with a few thousand clean pages. It starts to break when you point it at millions of messy company documents.</p>
+
+<h3 id="where-the-simple-version-breaks">Where the simple version breaks</h3>
+
+<p>These are the problems that show up quickly with real data.</p>
+
+<ul>
+  <li><strong>The right document exists, but the search misses it.</strong> Say the answer is one sentence inside a long contract. That sentence lands in a chunk full of legal boilerplate, so the chunk’s embedding mostly reflects the boilerplate. The question doesn’t match it, and the search never returns it.</li>
+  <li><strong>The results are all copies of the same thing.</strong> Five teams each keep a slightly different copy of the same policy. They fill every result slot, and the one chunk that actually answers the question gets pushed out.</li>
+  <li><strong>Follow-up questions don’t work.</strong> A user asks “and for enterprise customers?” On its own, that phrase means almost nothing, so the search returns random results.</li>
+  <li><strong>People see documents they shouldn’t.</strong> If the search ignores who is asking, it can return a confidential document from another team, and the model will happily quote it.</li>
+  <li><strong>Answers are out of date.</strong> If the documents are only re-indexed once a night, a user can’t ask about a change they made an hour ago.</li>
+  <li><strong>Nobody can tell what went wrong.</strong> When answers get worse, it’s hard to know whether the search, the splitting, or the model is to blame.</li>
+</ul>
+
+<p>None of these are fixed by switching to a smarter model. The model can only work with what it’s given.</p>
+
+<h3 id="what-the-fixes-look-like">What the fixes look like</h3>
+
+<p>Each fix below is a plain engineering idea. None of them needs a machine learning background.</p>
+
+<p><strong>Split documents with care.</strong> How you split decides the smallest thing your search can ever return. A common trick is to search over small chunks, because small chunks match questions more precisely, but send the model the larger section around the match, because the model needs context to answer. It also helps to attach the section heading to each chunk. “Customers may cancel within 30 days” is vague on its own. “Billing &gt; Refunds &gt; Enterprise: Customers may cancel within 30 days” is not.</p>
+
+<p><strong>Use two kinds of search and combine them.</strong> Embedding search is good at meaning but bad at exact codes and names. If a user searches for an error code like <code class="language-plaintext highlighter-rouge">ERR_4823</code>, an embedding model may not understand it at all. Classic keyword search, the kind behind Elasticsearch, finds exact words easily but doesn’t know that “yearly” and “annual” mean the same thing. Running both and merging the results covers each one’s blind spot. A simple merge rule is to favor documents that rank high in both lists.</p>
+
+<p><strong>Double-check the shortlist.</strong> Fast search gets you a rough shortlist of, say, 100 candidates. Then a slower, more careful model, called a reranker, reads the question and each candidate together and picks the best 10. It’s like hiring: a quick résumé screen first, then real interviews for the shortlist only. The careful model would be far too slow to run on every document, but it’s fine on 100. This is also a good place to drop near-duplicates, so the final results aren’t ten copies of one policy.</p>
+
+<p><strong>Rewrite follow-up questions.</strong> Before searching, a small, fast model can use the conversation so far to turn “and for enterprise customers?” into a full question like “How long do enterprise customers have to request a refund?” Logging both the original and the rewritten question makes problems much easier to debug later.</p>
+
+<p><strong>Respect who can see what.</strong> Permissions have to be applied during the search, before anything reaches the model. Filtering afterward is risky, because a forbidden document can slip through, or the filter can remove so much that nothing is left. When there are many customers that must stay strictly separate, the cleanest option is often a separate index per customer, the same way some databases keep each customer’s data in its own shard.</p>
+
+<p><strong>Keep the index fresh.</strong> The search index is a copy of your documents in a different shape. Whenever a document changes, the index needs to change too. The usual approach is a worker that listens for change events, re-processes only the parts of a document that changed, and removes deleted documents. A nightly job then double-checks that nothing was missed. This is the same kind of problem I wrote about in <a href="/blog/replacing-manual-pipelines-with-workers">replacing manual pipelines with workers</a> and <a href="/blog/data-infra-is-the-bottleneck-for-enterprise-ai">data infrastructure being the bottleneck for AI</a>.</p>
+
+<p><strong>Measure each step separately.</strong> Build a list of test questions where you already know which documents hold the answer. Then check how often the search actually returns those documents. This works like a test suite. Without it, you can’t tell whether a change helped or hurt. Measure the search and the final answer separately, because “the search never found the document” and “the model ignored the document it was given” look the same from the outside but need very different fixes.</p>
+
+<h3 id="the-model-is-the-smallest-box">The model is the smallest box</h3>
+
+<p>Put all of that together, and the picture looks like this.</p>
+
+<pre><code class="language-mermaid">flowchart LR
+    subgraph Prepare documents
+      D[(Company documents)] --&gt; W[Watch for changes]
+      W --&gt; C[Split into chunks]
+      C --&gt; I[(Search indexes&lt;br/&gt;meaning + keyword)]
+      W --&gt; ACL[Track who can see what]
+      ACL --&gt; I
+    end
+    subgraph Answer a question
+      Q[Question] --&gt; R[Rewrite follow-ups]
+      R --&gt; S[Search both indexes]
+      I --&gt; S
+      S --&gt; RR[Double-check shortlist]
+      RR --&gt; M[AI model]
+      M --&gt; A[Answer with sources]
+    end
+</code></pre>
+
+<p>Almost every box is about finding and preparing the right information. The AI model is one box near the end.</p>
+
+<p>When you do get to the model, a few simple habits help. Send it a handful of good passages rather than a huge pile, since models tend to lose track of information buried in the middle of a long prompt. Tell it to say “I don’t know” when the passages don’t contain the answer. Ask it to cite which passage each claim came from, so users can check.</p>
+
+<h3 id="closing-thought">Closing thought</h3>
+
+<p>RAG is often described as an AI technique, but it’s really a search system with an AI model at the end. Search is an old field with well-known methods, and most of RAG’s hard problems are search and data problems.</p>
+
+<p>So if a RAG system gives bad answers, the first question isn’t “which model should we use?” It’s “what did we actually hand the model?” Look there first.</p>
+
+    
+
+
+  
+  
+
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+    
+    
+
+    
+    
+
+    
+  
+
+  
+
+  
+    <div class="related">
+      <h4>Read more like this</h4>
+      <ul class="related-posts">
+        
+          
+          <li>
+            <a href="/blog/what-five-nines-actually-asks-of-you">What a 99.999% availability target actually asks of you</a>
+            <small>2026-06-19</small>
+          </li>
+        
+          
+          <li>
+            <a href="/blog/how-https-actually-works">How HTTPS actually works, from a typed name to an encrypted connection</a>
+            <small>2026-06-17</small>
+          </li>
+        
+          
+          <li>
+            <a href="/blog/network-telemetry-is-a-big-data-problem">Network telemetry is a big-data problem</a>
+            <small>2026-06-12</small>
+          </li>
+        
+          
+          <li>
+            <a href="/blog/data-infra-is-the-bottleneck-for-enterprise-ai">Data infrastructure is the bottleneck for enterprise AI, not the models</a>
+            <small>2026-05-05</small>
+          </li>
+        
+          
+          <li>
+            <a href="/blog/fairness-aware-metrics-for-gig-economy">Designing fairness-aware performance metrics for gig-economy workforces</a>
+            <small>2026-05-02</small>
+          </li>
+        
+      </ul>
+    </div>
+  
+
+
+  </div>
+</div>
+  </div>
+
+  <!--Footer-->
+<footer>
+
+  <p class="simple-footer" align="center">&copy; 2026 <a class="simple-footer" href="/">TakaSoft</a></p>
+
+  <!-- Bootstrap 5 JS bundle (includes Popper; no jQuery dependency) -->
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/js/bootstrap.bundle.min.js" integrity="sha384-FKyoEForCGlyvwx9Hj09JcYn3nv7wiPVlz7YYwJrWVcXK/BmnVDxM+D2scQbITxI" crossorigin="anonymous"></script>
+
+  <!-- Infinite scroll for the post list. Only kicks in on pages that
+       expose the #load-more button (homepage + paginated /pageN/ pages).
+       Falls back gracefully: with JS off, the button is a normal link
+       to the next page. -->
+  <script>
+    (function () {
+      const button = document.getElementById('load-more');
+      if (!button) return;
+
+      let loading = false;
+
+      async function loadMore() {
+        if (loading) return;
+        const nextUrl = button.getAttribute('href');
+        if (!nextUrl) return;
+
+        loading = true;
+        const originalText = button.textContent;
+        button.textContent = 'Loading…';
+
+        try {
+          const res = await fetch(nextUrl);
+          if (!res.ok) throw new Error(res.status);
+          const html = await res.text();
+          const doc = new DOMParser().parseFromString(html, 'text/html');
+
+          const container = document.querySelector('.posts');
+          doc.querySelectorAll('.posts > .post, .posts > hr').forEach(node => {
+            container.appendChild(document.importNode(node, true));
+          });
+
+          const nextButton = doc.getElementById('load-more');
+          if (nextButton && nextButton.getAttribute('href')) {
+            button.setAttribute('href', nextButton.getAttribute('href'));
+            button.textContent = originalText;
+          } else {
+            button.parentElement.remove();
+          }
+        } catch (e) {
+          console.error('Failed to load more posts:', e);
+          button.textContent = originalText + ' (retry)';
+        } finally {
+          loading = false;
+        }
+      }
+
+      // Auto-trigger when the button scrolls into view.
+      const observer = new IntersectionObserver((entries) => {
+        entries.forEach(entry => { if (entry.isIntersecting) loadMore(); });
+      }, { rootMargin: '200px' });
+      observer.observe(button);
+
+      // Handle manual click too — prevent navigation, do the fetch instead.
+      button.addEventListener('click', (e) => { e.preventDefault(); loadMore(); });
+    })();
+  </script>
+
+  <!-- Mermaid: lazy-load only on pages that have ```mermaid blocks. -->
+  <script type="module">
+    if (document.querySelector('.language-mermaid')) {
+      const { default: mermaid } = await import('https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs');
+      // Each diagram sits in a clipped viewport so zooming never widens the page.
+      const diagrams = [];
+      document.querySelectorAll('.language-mermaid').forEach(el => {
+        const code = el.textContent;
+        const target = el.closest('pre') || el;
+        const div = document.createElement('div');
+        div.className = 'mermaid';
+        div.textContent = code;
+        const figure = document.createElement('figure');
+        figure.className = 'mermaid-zoom';
+        figure.innerHTML =
+          '<div class="btn-group btn-group-sm mermaid-zoom-controls" role="group" aria-label="Diagram zoom">' +
+          '<button type="button" class="btn btn-outline-secondary" data-zoom="in" aria-label="Zoom in">+</button>' +
+          '<button type="button" class="btn btn-outline-secondary" data-zoom="out" aria-label="Zoom out">&minus;</button>' +
+          '<button type="button" class="btn btn-outline-secondary" data-zoom="reset" aria-label="Reset zoom">Reset</button>' +
+          '</div>' +
+          '<div class="mermaid-zoom-viewport" tabindex="0" role="region" aria-label="Diagram. Plus and minus keys zoom, arrow keys move it when zoomed, 0 resets."></div>' +
+          '<figcaption class="small text-muted">Pinch or Ctrl + scroll to zoom. Drag to move when zoomed.</figcaption>';
+        figure.querySelector('.mermaid-zoom-viewport').appendChild(div);
+        target.replaceWith(figure);
+        diagrams.push(figure);
+      });
+      mermaid.initialize({ startOnLoad: false, theme: 'default' });
+      await mermaid.run();
+
+      const style = document.createElement('style');
+      style.textContent =
+        '.mermaid-zoom{margin:1rem 0}' +
+        '.mermaid-zoom-controls{margin-bottom:.5rem}' +
+        '.mermaid-zoom-viewport{overflow:hidden;border:1px solid var(--bs-border-color,#dee2e6);border-radius:.375rem;padding:.5rem}' +
+        '.mermaid-zoom-viewport:focus-visible{outline:2px solid var(--bs-primary,#0d6efd);outline-offset:2px}' +
+        '.mermaid-zoom-viewport.is-zoomed{cursor:grab}' +
+        '.mermaid-zoom figcaption{margin-top:.25rem}';
+      document.head.appendChild(style);
+
+      const { default: Panzoom } = await import('https://cdn.jsdelivr.net/npm/@panzoom/panzoom@4.6.2/dist/panzoom.es.js');
+      diagrams.forEach(figure => {
+        const viewport = figure.querySelector('.mermaid-zoom-viewport');
+        const diagram = viewport.querySelector('.mermaid');
+        // pan-y keeps normal page scrolling on touch until the diagram is zoomed in.
+        const pz = Panzoom(diagram, { maxScale: 5, minScale: 0.5, step: 0.3, panOnlyWhenZoomed: true, touchAction: 'pan-y' });
+        const setTouch = () => {
+          const zoomed = pz.getScale() > 1;
+          viewport.classList.toggle('is-zoomed', zoomed);
+          const action = zoomed ? 'none' : 'pan-y';
+          viewport.style.touchAction = action;
+          diagram.style.touchAction = action;
+        };
+        diagram.addEventListener('panzoomchange', setTouch);
+        // Plain wheel scrolls the page. Ctrl + wheel (and trackpad pinch) zooms.
+        viewport.addEventListener('wheel', e => { if (e.ctrlKey) pz.zoomWithWheel(e); }, { passive: false });
+        figure.querySelector('.mermaid-zoom-controls').addEventListener('click', e => {
+          const action = e.target.closest('button')?.dataset.zoom;
+          if (action === 'in') pz.zoomIn();
+          else if (action === 'out') pz.zoomOut();
+          else if (action === 'reset') pz.reset();
+        });
+        viewport.addEventListener('keydown', e => {
+          const step = 40;
+          const moves = { ArrowLeft: [step, 0], ArrowRight: [-step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] };
+          if (e.key === '+' || e.key === '=') pz.zoomIn();
+          else if (e.key === '-') pz.zoomOut();
+          else if (e.key === '0') pz.reset();
+          else if (moves[e.key] && pz.getScale() > 1) pz.pan(...moves[e.key], { relative: true });
+          else return;
+          e.preventDefault();
+        });
+      });
+    }
+  </script>
+
+  
+  <!-- Cloudflare Web Analytics -->
+  <script defer src="https://static.cloudflareinsights.com/beacon.min.js"
+          data-cf-beacon='{"token": "931d22298716480fa54ecf46c2bd406b"}'></script>
+  <!-- End Cloudflare Web Analytics -->
+  
+
+  
+
+</footer>
+
+
+  </body>
+</html>
